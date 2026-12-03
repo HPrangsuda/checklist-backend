@@ -1317,7 +1317,7 @@ public class MachineService {
         }
         return String.format("{"
                 + "\"config\":{\"wide_screen_mode\":true},"
-                + "\"header\":{\"title\":{\"tag\":\"plain_text\",\"content\":\"อัปเดตข้อมูลเครื่องจักร\"},\"template\":\"orange\"},"
+                + "\"header\":{\"title\":{\"tag\":\"plain_text\",\"content\":\"อัปเดตข้อมูลเครื่องจักร \"},\"template\":\"orange\"},"
                 + "\"elements\":[%s]}", elements);
     }
 
