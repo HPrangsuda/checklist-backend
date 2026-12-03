@@ -37,6 +37,7 @@ import org.springframework.data.relational.core.sql.SqlIdentifier;
 import org.springframework.r2dbc.core.DatabaseClient;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.reactive.TransactionalOperator;
 import org.springframework.util.StringUtils;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
@@ -61,6 +62,7 @@ public class MachineService {
     private final CommonService commonService;
     private final KpiService kpiService;
     private final LarkService larkService;
+    private final TransactionalOperator tx;
 
     private static final List<String> ACTIVE_STATUSES = MachineStatus.activeDbValues();
 
@@ -97,9 +99,11 @@ public class MachineService {
                 .flatMap(validateDTO -> resolveDepartmentFields(validateDTO)
                         .flatMap(resolvedDTO -> {
                             Machine machine = buildFromDTO(resolvedDTO);
+                            // save เครื่อง + related records + history ใน transaction เดียว (Lark อยู่นอก tx)
                             return commonService.save(machine, Machine.class)
                                     .flatMap(savedMachine -> createRelatedRecords(savedMachine, resolvedDTO)
                                             .then(Mono.just(savedMachine)))
+                                    .as(tx::transactional)
                                     .flatMap(savedMachine ->
                                             notifyAdminsNewMachine(savedMachine)
                                                     .onErrorResume(e -> {
@@ -145,34 +149,68 @@ public class MachineService {
         if (dto.getMaintenanceList() != null && !dto.getMaintenanceList().isEmpty())
             tasks.add(createMaintenanceRecords(machine, dto.getMaintenanceList()).then());
 
-        if (machine.getResponsiblePersonId() != null) {
-            Mono<Void> insertHistory = template
-                    .exists(Query.query(
-                                    Criteria.where("machine_code").is(machine.getMachineCode())
-                                            .and("effective_to").isNull()),
-                            ResponsibleHistory.class)
-                    .flatMap(exists -> {
-                        if (exists) {
-                            log.warn("responsible_history open record already exists for machine={}, skipping insert",
-                                    machine.getMachineCode());
-                            return Mono.<Void>empty();
-                        }
-                        ResponsibleHistory history = ResponsibleHistory.builder()
-                                .machineCode(machine.getMachineCode())
-                                .responsiblePersonId(machine.getResponsiblePersonId())
-                                .effectiveFrom(LocalDate.now())
-                                .effectiveTo(null)
-                                .build();
-                        return template.insert(history).then();
-                    })
-                    .onErrorResume(org.springframework.dao.DuplicateKeyException.class, ex -> {
-                        log.warn("responsible_history duplicate key for machine={}, skipping", machine.getMachineCode());
-                        return Mono.empty();
-                    });
-            tasks.add(insertHistory);
-        }
+        tasks.add(syncResponsibleHistory(
+                machine.getMachineCode(),
+                machine.getResponsiblePersonId(),
+                !isNonActiveStatus(machine.getMachineStatus())));
 
         return Mono.when(tasks);
+    }
+
+    // =========================================================================
+    //  RESPONSIBLE HISTORY
+    // =========================================================================
+
+    /**
+     * ให้ responsible_history แถวที่เปิดอยู่ (effective_to IS NULL) ตรงกับสถานะปัจจุบันของเครื่องเสมอ
+     * - active + มีผู้รับผิดชอบ → ต้องมีแถวเปิดของคนนั้น 1 แถว
+     * - non-active หรือไม่มีผู้รับผิดชอบ → ต้องไม่มีแถวเปิด
+     * แถวเปิดที่เริ่มวันนี้แล้วถูกเปลี่ยนวันนี้ → ลบทิ้ง (กัน effective_to < effective_from)
+     * เรียกซ้ำได้ (idempotent) จึงซ่อมเครื่องเก่า / เครื่องที่ history หลุดไปได้เองเมื่อถูกบันทึกครั้งถัดไป
+     */
+    private Mono<Void> syncResponsibleHistory(String machineCode, Long personId, boolean active) {
+        LocalDate today   = LocalDate.now();
+        Criteria  openRow = Criteria.where("machine_code").is(machineCode).and("effective_to").isNull();
+
+        return template.select(Query.query(openRow), ResponsibleHistory.class)
+                .collectList()
+                .flatMap(openRows -> {
+                    boolean wantOpen = active && personId != null;
+
+                    // ถูกต้องอยู่แล้ว: มีแถวเปิดแถวเดียว และเป็นคนเดียวกัน
+                    if (wantOpen && openRows.size() == 1
+                            && personId.equals(openRows.get(0).getResponsiblePersonId()))
+                        return Mono.<Void>empty();
+
+                    Mono<Void> close = Mono.empty();
+                    if (!openRows.isEmpty()) {
+                        // แถวที่เปิดวันนี้ → ลบ, แถวที่เปิดก่อนวันนี้ → ปิดที่เมื่อวาน
+                        Mono<Void> deleteToday = template.delete(
+                                Query.query(Criteria.where("machine_code").is(machineCode)
+                                        .and("effective_to").isNull()
+                                        .and("effective_from").greaterThanOrEquals(today)),
+                                ResponsibleHistory.class).then();
+                        Mono<Void> closeOlder = template.update(
+                                Query.query(Criteria.where("machine_code").is(machineCode)
+                                        .and("effective_to").isNull()
+                                        .and("effective_from").lessThan(today)),
+                                Update.update("effective_to", today.minusDays(1)),
+                                ResponsibleHistory.class).then();
+                        close = deleteToday.then(closeOlder);
+                    }
+
+                    Mono<Void> insert = !wantOpen ? Mono.empty()
+                            : template.insert(ResponsibleHistory.builder()
+                            .machineCode(machineCode)
+                            .responsiblePersonId(personId)
+                            .effectiveFrom(today)
+                            .effectiveTo(null)
+                            .build()).then();
+
+                    return close.then(insert);
+                })
+                .doOnSuccess(v -> log.debug("Synced responsible_history machine={} person={} active={}",
+                        machineCode, personId, active));
     }
 
     private Mono<Void> createCalibrationRecord(Machine machine, CalibrationDTO dto) {
@@ -264,36 +302,21 @@ public class MachineService {
                             Mono<Void> notify        = notifyMachineUpdate(snapshot, v, personChanged, newPersonId)
                                     .onErrorResume(e -> { log.warn("Notify update failed (non-blocking): {}", e.getMessage()); return Mono.empty(); });
 
-                            if (!personChanged && !nonActive) {
-                                return updateMachine.then(updateMaint).then(updateCal).then(cancelRecords).then(notify)
-                                        .then(Mono.just(ApiResponse.<Void>success("MS003")));
-                            }
+                            // sync history ทุกครั้ง (ไม่ใช่เฉพาะตอนเปลี่ยนคน) → ครอบกรณีกลับมา active / เครื่องเก่าไม่มี history
+                            boolean wasNonActive    = isNonActiveStatus(existing.getMachineStatus());
+                            Long    effectivePerson = newPersonId != null ? newPersonId : oldPersonId;
+                            Mono<Void> history = syncResponsibleHistory(existing.getMachineCode(), effectivePerson, !nonActive);
 
-                            LocalDate today     = LocalDate.now();
-                            LocalDate yesterday = today.minusDays(1);
+                            Mono<Void> dbWork = updateMachine.then(updateMaint).then(updateCal)
+                                    .then(cancelRecords).then(history)
+                                    .as(tx::transactional);
 
-                            Mono<Void> closeOld = template.update(
-                                    Query.query(Criteria.where("machine_code").is(existing.getMachineCode()).and("effective_to").isNull()),
-                                    Update.update("effective_to", yesterday),
-                                    ResponsibleHistory.class).then();
+                            boolean needKpi = personChanged || nonActive != wasNonActive;
+                            Mono<Void> kpi = !needKpi ? Mono.empty()
+                                    : (oldPersonId != null ? kpiService.recalculateKpiForPerson(oldPersonId) : Mono.<Void>empty())
+                                    .then(personChanged ? kpiService.recalculateKpiForPerson(newPersonId) : Mono.<Void>empty());
 
-                            Mono<Void> insertNew = Mono.empty();
-                            if (personChanged && !nonActive) {
-                                ResponsibleHistory newHistory = ResponsibleHistory.builder()
-                                        .machineCode(existing.getMachineCode())
-                                        .responsiblePersonId(newPersonId)
-                                        .effectiveFrom(today)
-                                        .effectiveTo(null)
-                                        .build();
-                                insertNew = template.insert(newHistory).then();
-                            }
-
-                            Mono<Void> kpiOld = kpiService.recalculateKpiForPerson(oldPersonId);
-                            Mono<Void> kpiNew = (personChanged && !nonActive)
-                                    ? kpiService.recalculateKpiForPerson(newPersonId) : Mono.empty();
-
-                            return updateMachine.then(updateMaint).then(updateCal).then(cancelRecords)
-                                    .then(closeOld).then(insertNew).then(kpiOld).then(kpiNew).then(notify)
+                            return dbWork.then(kpi).then(notify)
                                     .then(Mono.just(ApiResponse.<Void>success("MS003")));
                         }))
                 .onErrorResume(ThrowException.class, e -> {
@@ -478,22 +501,18 @@ public class MachineService {
     // =========================================================================
 
     public Mono<ApiResponse<Void>> changeResponsiblePerson(String machineCode, Long newPersonId) {
-        LocalDate today     = LocalDate.now();
-        LocalDate yesterday = today.minusDays(1);
         return template.selectOne(Query.query(Criteria.where("machine_code").is(machineCode)), Machine.class)
                 .switchIfEmpty(Mono.error(new ThrowException("MS030", "Machine not found: " + machineCode)))
                 .flatMap(machine -> {
                     Long oldPersonId = machine.getResponsiblePersonId();
-                    Mono<Void> closeOld = template.update(
-                            Query.query(Criteria.where("machine_code").is(machineCode).and("effective_to").isNull()),
-                            Update.update("effective_to", yesterday), ResponsibleHistory.class).then();
-                    ResponsibleHistory newHistory = ResponsibleHistory.builder()
-                            .machineCode(machineCode).responsiblePersonId(newPersonId).effectiveFrom(today).build();
-                    Mono<Void> insertNew     = template.insert(newHistory).then();
                     machine.setResponsiblePersonId(newPersonId);
-                    Mono<Void> updateMachine = template.update(machine).then();
-                    return closeOld.then(insertNew).then(updateMachine)
-                            .then(kpiService.recalculateKpiForPerson(oldPersonId))
+                    Mono<Void> dbWork = template.update(machine).then()
+                            .then(syncResponsibleHistory(machineCode, newPersonId,
+                                    !isNonActiveStatus(machine.getMachineStatus())))
+                            .as(tx::transactional);
+                    Mono<Void> kpiOld = oldPersonId != null ? kpiService.recalculateKpiForPerson(oldPersonId) : Mono.empty();
+                    return dbWork
+                            .then(kpiOld)
                             .then(kpiService.recalculateKpiForPerson(newPersonId))
                             .then(Mono.just(ApiResponse.<Void>success("MS031")));
                 })
