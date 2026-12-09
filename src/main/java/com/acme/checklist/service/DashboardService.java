@@ -16,6 +16,7 @@ import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.time.LocalDate;
+import java.time.ZoneId;
 import java.util.List;
 import java.util.Objects;
 
@@ -26,6 +27,11 @@ public class DashboardService {
     private final R2dbcEntityTemplate template;
 
     private static final String ACTIVE_STATUS_IN = MachineStatus.sqlInClause();
+
+    private static final ZoneId ZONE = ZoneId.of("Asia/Bangkok");
+
+    /** "วันนี้" ตามเวลาไทย — ไม่ใช้ CURRENT_DATE เพราะ DB อาจตั้ง timezone เป็น UTC (ก่อน 7 โมงจะได้เมื่อวาน) */
+    private static final String TODAY_SQL = "(now() AT TIME ZONE 'Asia/Bangkok')::date";
 
     private Mono<MemberPrincipal> getPrincipal() {
         return ReactiveSecurityContextHolder.getContext()
@@ -71,19 +77,21 @@ public class DashboardService {
                      FROM calibration_record cr
                      JOIN machine mc ON cr.machine_code = mc.machine_code
                      %s
-                       AND cr.due_date BETWEEN CURRENT_DATE AND CURRENT_DATE + INTERVAL '30 days'
+                       AND cr.due_date BETWEEN %s AND %s + 30
+                       AND cr.certificate_date IS NULL
                        AND (cr.is_canceled = FALSE OR cr.is_canceled IS NULL)
                     ) AS total_calibration,
                     (SELECT COUNT(DISTINCT mr.id)
                      FROM maintenance_record mr
                      JOIN machine mc ON mr.machine_code = mc.machine_code
                      %s
-                       AND mr.due_date BETWEEN CURRENT_DATE AND CURRENT_DATE + INTERVAL '30 days'
+                       AND mr.due_date BETWEEN %s AND %s + 30
+                       AND mr.actual_date IS NULL
                        AND (mr.is_canceled = FALSE OR mr.is_canceled IS NULL)
                     ) AS total_maintenance
                 FROM machine m
                 %s
-            """.formatted(operationalValue, subWhere, subWhere, machineWhere);
+            """.formatted(operationalValue, subWhere, TODAY_SQL, TODAY_SQL, subWhere, TODAY_SQL, TODAY_SQL, machineWhere);
 
             var spec = template.getDatabaseClient().sql(sql);
             if (f.memberId() != null) spec = spec.bind(0, f.memberId());
@@ -135,12 +143,13 @@ public class DashboardService {
                     m.responsible_person_name AS assignee
                 FROM calibration_record cr
                 JOIN machine m ON cr.machine_code = m.machine_code
-                WHERE cr.due_date BETWEEN CURRENT_DATE AND CURRENT_DATE + INTERVAL '30 days'
+                WHERE cr.due_date BETWEEN %s AND %s + 30
                   AND (cr.is_canceled = FALSE OR cr.is_canceled IS NULL)
+                  AND cr.certificate_date IS NULL
                   %s
                   %s
                 ORDER BY cr.id, cr.due_date ASC
-            """.formatted(statusAnd, roleAnd);
+            """.formatted(TODAY_SQL, TODAY_SQL, statusAnd, roleAnd);
 
             String maintenanceSql = """
                 SELECT DISTINCT ON (mr.id)
@@ -150,13 +159,13 @@ public class DashboardService {
                     m.responsible_person_name AS assignee
                 FROM maintenance_record mr
                 JOIN machine m ON mr.machine_code = m.machine_code
-                WHERE mr.due_date BETWEEN CURRENT_DATE AND CURRENT_DATE + INTERVAL '30 days'
+                WHERE mr.due_date BETWEEN %s AND %s + 30
                   AND (mr.is_canceled = FALSE OR mr.is_canceled IS NULL)
                   AND mr.actual_date IS NULL
                   %s
                   %s
                 ORDER BY mr.id, mr.due_date ASC
-            """.formatted(statusAnd, roleAnd);
+            """.formatted(TODAY_SQL, TODAY_SQL, statusAnd, roleAnd);
 
             var calSpec   = template.getDatabaseClient().sql(calibrationSql);
             var maintSpec = template.getDatabaseClient().sql(maintenanceSql);
@@ -185,57 +194,30 @@ public class DashboardService {
     }
 
     // =========================================================================
-    //  MAINTENANCE STATS
+    //  MAINTENANCE / CALIBRATION STATS
+    //
+    //  สถานะคำนวณจากวันที่ (ไม่มีคอลัมน์สถานะที่เชื่อถือได้):
+    //    ทันเวลา   = ทำเสร็จ/ได้ใบรับรอง ไม่เกิน due_date
+    //    เลยกำหนด = ทำเสร็จ/ได้ใบรับรอง หลัง due_date  หรือ  ยังไม่เสร็จแต่เลย due_date แล้ว
+    //    (ยังไม่เสร็จและยังไม่ถึง due_date = รอดำเนินการ → ไม่นับ)
+    //  เกณฑ์เดียวกับหน้า calibration/edit และ CalibrationScheduler
+    //
+    //  maintenance: เดิมเทียบ mr.status = 'ON TIME' แต่ระบบบันทึกเป็น 'On Time' → ได้ 0 เสมอ
+    //  calibration: เดิมใช้ cr.calibration_status ซึ่งไม่มีในตาราง → bad SQL grammar
     // =========================================================================
 
     public Mono<ListResponse<List<MaintenanceStatsDTO>>> getMaintenanceStats() {
         return getPrincipal().flatMap(principal -> {
-            MachineFilter f = buildMachineFilter(
-                    principal.role(), principal.memberId(), principal.departmentId());
-            String currentYear = String.valueOf(LocalDate.now().getYear());
-
-            // DEPARTMENT_ADMIN ใช้ inline subquery → ไม่มี $2 param
-            String joinWhere = f.clause() != null
-                    ? "JOIN machine m ON mr.machine_code = m.machine_code"
-                    + " AND m.machine_status IN (" + ACTIVE_STATUS_IN + ")"
-                    + " AND " + (f.memberId() != null ? f.clause().replace("$1", "$2") : f.clause())
-                    : "JOIN machine m ON mr.machine_code = m.machine_code"
-                    + " AND m.machine_status IN (" + ACTIVE_STATUS_IN + ")";
-
-            String sql = """
-                WITH months AS (SELECT generate_series(1, 12) AS month_num),
-                stats AS (
-                    SELECT
-                        EXTRACT(MONTH FROM mr.due_date)::integer AS month_num,
-                        COUNT(DISTINCT CASE WHEN mr.status = 'ON TIME' AND mr.actual_date <= mr.due_date THEN mr.id END) AS on_time,
-                        COUNT(DISTINCT CASE WHEN mr.status = 'OVERDUE' AND mr.actual_date > mr.due_date THEN mr.id END) AS overdue
-                    FROM maintenance_record mr
-                    %s
-                    WHERE mr.years = $1
-                      AND (mr.is_canceled = FALSE OR mr.is_canceled IS NULL)
-                    GROUP BY EXTRACT(MONTH FROM mr.due_date)
-                )
-                SELECT m.month_num,
-                       COALESCE(s.on_time, 0) AS on_time,
-                       COALESCE(s.overdue, 0) AS overdue
-                FROM months m
-                LEFT JOIN stats s ON m.month_num = s.month_num
-                ORDER BY m.month_num
-            """.formatted(joinWhere);
-
-            var spec = template.getDatabaseClient().sql(sql).bind(0, currentYear);
-            if (f.memberId() != null) spec = spec.bind(1, f.memberId());
-
-            return spec.map((row, metadata) -> {
-                        Integer monthNum = row.get("month_num", Integer.class);
-                        return MaintenanceStatsDTO.builder()
-                                .month(getEngMonthAbbreviation(monthNum != null ? monthNum : 1))
-                                .year(Integer.parseInt(currentYear))
-                                .on_time(getLongValue(row, "on_time"))
-                                .overdue(getLongValue(row, "overdue"))
-                                .build();
-                    })
-                    .all().collectList()
+            int year = LocalDate.now(ZONE).getYear();
+            return fetchMonthlyStats(principal, "maintenance_record", "actual_date", year)
+                    .map(rows -> rows.stream()
+                            .map(r -> MaintenanceStatsDTO.builder()
+                                    .month(getEngMonthAbbreviation(r.month()))
+                                    .year(year)
+                                    .on_time(r.onTime())
+                                    .overdue(r.overdue())
+                                    .build())
+                            .toList())
                     .map(stats -> ListResponse.<List<MaintenanceStatsDTO>>builder()
                             .success(true).message("Success").data(stats).build())
                     .onErrorResume(e -> {
@@ -247,58 +229,18 @@ public class DashboardService {
         });
     }
 
-    // =========================================================================
-    //  CALIBRATION STATS
-    // =========================================================================
-
     public Mono<ListResponse<List<CalibrationStatsDTO>>> getCalibrationStats() {
         return getPrincipal().flatMap(principal -> {
-            MachineFilter f = buildMachineFilter(
-                    principal.role(), principal.memberId(), principal.departmentId());
-            String currentYear = String.valueOf(LocalDate.now().getYear());
-
-            // DEPARTMENT_ADMIN ใช้ inline subquery → ไม่มี $2 param
-            String joinWhere = f.clause() != null
-                    ? "JOIN machine m ON cr.machine_code = m.machine_code"
-                    + " AND m.machine_status IN (" + ACTIVE_STATUS_IN + ")"
-                    + " AND " + (f.memberId() != null ? f.clause().replace("$1", "$2") : f.clause())
-                    : "JOIN machine m ON cr.machine_code = m.machine_code"
-                    + " AND m.machine_status IN (" + ACTIVE_STATUS_IN + ")";
-
-            String sql = """
-                WITH months AS (SELECT generate_series(1, 12) AS month_num),
-                stats AS (
-                    SELECT
-                        EXTRACT(MONTH FROM cr.due_date)::integer AS month_num,
-                        COUNT(DISTINCT CASE WHEN cr.calibration_status = 'ON TIME' AND cr.certificate_date <= cr.due_date THEN cr.id END) AS on_time,
-                        COUNT(DISTINCT CASE WHEN cr.calibration_status = 'OVERDUE' AND cr.certificate_date > cr.due_date THEN cr.id END) AS overdue
-                    FROM calibration_record cr
-                    %s
-                    WHERE cr.years = $1
-                      AND (cr.is_canceled = FALSE OR cr.is_canceled IS NULL)
-                    GROUP BY EXTRACT(MONTH FROM cr.due_date)
-                )
-                SELECT m.month_num,
-                       COALESCE(s.on_time, 0) AS on_time,
-                       COALESCE(s.overdue, 0) AS overdue
-                FROM months m
-                LEFT JOIN stats s ON m.month_num = s.month_num
-                ORDER BY m.month_num
-            """.formatted(joinWhere);
-
-            var spec = template.getDatabaseClient().sql(sql).bind(0, currentYear);
-            if (f.memberId() != null) spec = spec.bind(1, f.memberId());
-
-            return spec.map((row, metadata) -> {
-                        Integer monthNum = row.get("month_num", Integer.class);
-                        return CalibrationStatsDTO.builder()
-                                .month(getEngMonthAbbreviation(monthNum != null ? monthNum : 1))
-                                .year(Integer.parseInt(currentYear))
-                                .on_time(getLongValue(row, "on_time"))
-                                .overdue(getLongValue(row, "overdue"))
-                                .build();
-                    })
-                    .all().collectList()
+            int year = LocalDate.now(ZONE).getYear();
+            return fetchMonthlyStats(principal, "calibration_record", "certificate_date", year)
+                    .map(rows -> rows.stream()
+                            .map(r -> CalibrationStatsDTO.builder()
+                                    .month(getEngMonthAbbreviation(r.month()))
+                                    .year(year)
+                                    .on_time(r.onTime())
+                                    .overdue(r.overdue())
+                                    .build())
+                            .toList())
                     .map(stats -> ListResponse.<List<CalibrationStatsDTO>>builder()
                             .success(true).message("Success").data(stats).build())
                     .onErrorResume(e -> {
@@ -308,6 +250,57 @@ public class DashboardService {
                                 .data(List.of()).build());
                     });
         });
+    }
+
+    private record MonthlyStat(int month, long onTime, long overdue) {}
+
+    /**
+     * สถิติรายเดือน (ตาม due_date) ของ maintenance_record / calibration_record
+     * @param table    ชื่อตาราง (ค่าคงที่จากโค้ด ไม่ได้มาจาก input)
+     * @param doneCol  คอลัมน์วันที่ทำเสร็จ: actual_date / certificate_date
+     */
+    private Mono<List<MonthlyStat>> fetchMonthlyStats(MemberPrincipal principal, String table, String doneCol, int year) {
+        MachineFilter f = buildMachineFilter(principal.role(), principal.memberId(), principal.departmentId());
+
+        // EXISTS แทน JOIN → machine_code ซ้ำหลายแถวไม่ทำให้นับซ้ำ
+        // role filter ใช้ $1 เดิม → เลื่อนเป็น $2 เพราะ $1 คือปี
+        String machineExists = "EXISTS (SELECT 1 FROM machine m WHERE m.machine_code = r.machine_code"
+                + " AND m.machine_status IN (" + ACTIVE_STATUS_IN + ")"
+                + (f.clause() != null ? " AND " + f.clause().replace("$1", "$2") : "")
+                + ")";
+
+        String sql = """
+            WITH months AS (SELECT generate_series(1, 12) AS month_num),
+            stats AS (
+                SELECT
+                    EXTRACT(MONTH FROM r.due_date)::integer AS month_num,
+                    COUNT(*) FILTER (WHERE r.%1$s IS NOT NULL AND r.%1$s <= r.due_date) AS on_time,
+                    COUNT(*) FILTER (WHERE (r.%1$s IS NOT NULL AND r.%1$s > r.due_date)
+                                        OR (r.%1$s IS NULL AND r.due_date < %2$s))       AS overdue
+                FROM %3$s r
+                WHERE r.years = $1
+                  AND r.due_date IS NOT NULL
+                  AND (r.is_canceled = FALSE OR r.is_canceled IS NULL)
+                  AND %4$s
+                GROUP BY 1
+            )
+            SELECT mo.month_num,
+                   COALESCE(s.on_time, 0) AS on_time,
+                   COALESCE(s.overdue, 0) AS overdue
+            FROM months mo
+            LEFT JOIN stats s ON s.month_num = mo.month_num
+            ORDER BY mo.month_num
+        """.formatted(doneCol, TODAY_SQL, table, machineExists);
+
+        var spec = template.getDatabaseClient().sql(sql).bind(0, String.valueOf(year));
+        if (f.memberId() != null) spec = spec.bind(1, f.memberId());
+
+        return spec.map((row, meta) -> {
+                    Integer m = row.get("month_num", Integer.class);
+                    return new MonthlyStat(m != null ? m : 1, getLongValue(row, "on_time"), getLongValue(row, "overdue"));
+                })
+                .all()
+                .collectList();
     }
 
     // =========================================================================
