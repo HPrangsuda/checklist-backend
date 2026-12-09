@@ -30,7 +30,6 @@ public class MachineDTO {
     private LocalDate registerDate;
     private LocalDate cancelDate;
     private String reasonCancel;
-    private Boolean isCalibration;
     private String certificatePeriod;
     private String maintenancePeriod;
     private String image;

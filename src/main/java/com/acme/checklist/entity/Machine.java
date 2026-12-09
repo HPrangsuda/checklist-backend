@@ -64,9 +64,6 @@ public class Machine extends DataAudit {
     @Column("reason_cancel")
     private String reasonCancel;
 
-    @Column("is_calibration")
-    private Boolean calibration;
-
     @Column("certificate_period")
     private String certificatePeriod;
 

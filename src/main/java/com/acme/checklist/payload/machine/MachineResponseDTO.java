@@ -1,6 +1,8 @@
 package com.acme.checklist.payload.machine;
 
 import com.acme.checklist.entity.Machine;
+import com.acme.checklist.entity.MachineChecklist;
+import com.acme.checklist.entity.MaintenanceChecklist;
 import com.acme.checklist.payload.audit.AuditMemberDTO;
 import com.acme.checklist.payload.calibration.CalibrationResponseDTO;
 import com.acme.checklist.payload.maintenance.MaintenanceResponseDTO;
@@ -38,6 +40,7 @@ public class MachineResponseDTO {
     private LocalDate registerDate;
     private LocalDate cancelDate;
     private String reasonCancel;
+    /** มาจาก machine_type.is_calibration (set ใน MachineService.getById) */
     private Boolean isCalibration;
     private String certificatePeriod;
     private String maintenancePeriod;
@@ -73,12 +76,15 @@ public class MachineResponseDTO {
     private List<CalibrationResponseDTO> calibrationRecords;
     private List<MaintenanceResponseDTO> maintenanceRecords;
 
+    // ── รายการที่ต้องตรวจเช็ก (set ใน MachineService.getById) ──────────────────
+    private List<MachineChecklist>     machineChecklists;
+    private List<MaintenanceChecklist> maintenanceChecklists;
+
     public static MachineResponseDTO from(Machine machine, AuditMemberDTO createdBy, AuditMemberDTO updatedBy) {
         if (machine == null) return null;
         return MachineResponseDTO.builder()
                 .id(machine.getId())
                 .checkStatus(machine.getCheckStatus())
-                .isCalibration(machine.getCalibration())
                 .cancelDate(machine.getCancelDate())
                 .department(machine.getDepartment())
                 .machineGroupId(machine.getMachineGroupId())

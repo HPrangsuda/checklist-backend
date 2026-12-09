@@ -971,6 +971,24 @@ public class MachineService {
                             Query.query(Criteria.where("machine_code").is(machineCode)).sort(Sort.by(Sort.Direction.ASC, "round")),
                             MaintenanceRecord.class).collectList();
 
+                    // รายการที่ต้องตรวจเช็ก (machine_checklist / maintenance_checklist) ของเครื่องนี้
+                    Mono<List<MachineChecklist>> machineChecklistMono = template.select(
+                                    Query.query(Criteria.where("machine_code").is(machineCode)).sort(Sort.by(Sort.Direction.ASC, "id")),
+                                    MachineChecklist.class)
+                            .collectList()
+                            .onErrorResume(e -> {
+                                log.warn("Failed to load machine_checklist for {}: {}", machineCode, e.getMessage());
+                                return Mono.just(List.of());
+                            });
+                    Mono<List<MaintenanceChecklist>> maintChecklistMono = template.select(
+                                    Query.query(Criteria.where("machine_code").is(machineCode)).sort(Sort.by(Sort.Direction.ASC, "id")),
+                                    MaintenanceChecklist.class)
+                            .collectList()
+                            .onErrorResume(e -> {
+                                log.warn("Failed to load maintenance_checklist for {}: {}", machineCode, e.getMessage());
+                                return Mono.just(List.of());
+                            });
+
                     List<Long> auditIds = new ArrayList<>();
                     if (machine.getCreatedBy() != null) auditIds.add(machine.getCreatedBy());
                     if (machine.getUpdatedBy() != null) auditIds.add(machine.getUpdatedBy());
@@ -986,18 +1004,23 @@ public class MachineService {
                                     .bind("$1", gid).map((row, meta) -> row.get("machine_group_name", String.class)).first())
                             .defaultIfEmpty(machineGroup != null ? machineGroup : "");
 
-                    // [0] = machine_type_name, [1] = equipment_category (อาจเป็น null)
+                    // [0] = machine_type_name, [1] = equipment_category, [2] = is_calibration ("true"/"false"/null)
+                    // is_calibration ย้ายไปอยู่ที่ machine_type แล้ว (ไม่มีใน machine)
                     Mono<String[]> typeInfoMono = Mono.justOrEmpty(machineType)
                             .filter(tid -> machineGroup != null)
                             .flatMap(tid -> template.getDatabaseClient()
-                                    .sql("SELECT machine_type_name, equipment_category FROM machine_type " +
+                                    .sql("SELECT machine_type_name, equipment_category, is_calibration FROM machine_type " +
                                             "WHERE machine_group_id = $1 AND machine_type_id = $2 LIMIT 1")
                                     .bind("$1", machineGroup).bind("$2", tid)
-                                    .map((row, meta) -> new String[]{
-                                            row.get("machine_type_name",  String.class),
-                                            row.get("equipment_category", String.class)})
+                                    .map((row, meta) -> {
+                                        Boolean isCal = row.get("is_calibration", Boolean.class);
+                                        return new String[]{
+                                                row.get("machine_type_name",  String.class),
+                                                row.get("equipment_category", String.class),
+                                                isCal != null ? isCal.toString() : null};
+                                    })
                                     .first())
-                            .defaultIfEmpty(new String[]{ machineType != null ? machineType : "", null });
+                            .defaultIfEmpty(new String[]{ machineType != null ? machineType : "", null, null });
 
                     Mono<String> deptNameMono = Mono.justOrEmpty(deptCode)
                             .flatMap(code -> template.selectOne(Query.query(Criteria.where("department_code").is(code)), Department.class)
@@ -1005,7 +1028,8 @@ public class MachineService {
                             .defaultIfEmpty(deptCode != null ? deptCode : "");
 
                     return Mono.zip(calibMono, maintMono, auditMono, qrMono, supNameMono, mgrNameMono)
-                            .flatMap(t6 -> Mono.zip(groupNameMono, typeInfoMono, deptNameMono, reviewNameMono)
+                            .flatMap(t6 -> Mono.zip(groupNameMono, typeInfoMono, deptNameMono, reviewNameMono,
+                                            machineChecklistMono, maintChecklistMono)
                                     .map(t4 -> {
                                         MachineResponseDTO dto = MachineResponseDTO.from(machine,
                                                 machine.getCreatedBy() != null ? AuditMemberDTO.from(t6.getT3().get(machine.getCreatedBy())) : null,
@@ -1018,8 +1042,11 @@ public class MachineService {
                                         dto.setMachineGroupName(t4.getT1());
                                         dto.setMachineTypeName(t4.getT2()[0]);
                                         dto.setEquipmentCategory(t4.getT2()[1]);
+                                        dto.setIsCalibration(Boolean.parseBoolean(t4.getT2()[2]));
                                         dto.setDepartmentName(t4.getT3());
                                         dto.setReviewByName(StringUtils.hasText(t4.getT4()) ? t4.getT4() : null);
+                                        dto.setMachineChecklists(t4.getT5());
+                                        dto.setMaintenanceChecklists(t4.getT6());
                                         return ApiResponse.success("MS017", dto);
                                     }));
                 })
@@ -1098,7 +1125,6 @@ public class MachineService {
 
     public Machine buildFromDTO(MachineDTO dto) {
         return Machine.builder()
-                .calibration(dto.getIsCalibration() != null ? dto.getIsCalibration() : false)
                 .checkStatus(dto.getCheckStatus()).cancelDate(dto.getCancelDate()).department(dto.getDepartment())
                 .machineGroupId(dto.getMachineGroupId()).image(dto.getImage()).machineCode(dto.getMachineCode())
                 .model(dto.getModel()).brand(dto.getBrand()).machineName(dto.getMachineName())
@@ -1123,7 +1149,6 @@ public class MachineService {
     private Update buildUpdateFromDTO(MachineDTO dto) {
         Map<SqlIdentifier, Object> p = new HashMap<>();
         addIfNotNull(p, "machine_code",            dto.getMachineCode());
-        addIfNotNull(p, "calibration",             dto.getIsCalibration());
         addIfNotNull(p, "machine_name",            dto.getMachineName());
         addIfNotNull(p, "machine_number",          dto.getMachineNumber());
         addIfNotNull(p, "model",                   dto.getModel());

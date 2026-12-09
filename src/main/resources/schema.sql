@@ -15,7 +15,6 @@ CREATE TABLE IF NOT EXISTS machine (
     register_date DATE,
     cancel_date DATE,
     reason_cancel VARCHAR(255),
-    is_calibration BOOLEAN,
     certificate_period VARCHAR(50),
     maintenance_period VARCHAR(50),
     image TEXT,
