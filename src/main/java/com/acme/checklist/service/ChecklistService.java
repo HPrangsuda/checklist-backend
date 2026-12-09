@@ -128,10 +128,20 @@ public class ChecklistService {
     private Mono<ApiResponse<Void>> saveAsResponsiblePending(
             ChecklistDTO dto, Machine machine, ChecklistRecord record, Long memberId) {
 
-        record.setChecklistStatus(
-                machine.getSupervisorId() != null ? "PENDING SUPERVISOR" : "PENDING MANAGER"
-        );
-        record.setRecheck(true);
+        // ไม่มี supervisor และ manager → ข้ามขั้นอนุมัติ ไป COMPLETED เลย
+        String status;
+        if (machine.getSupervisorId() != null) {
+            status = "PENDING SUPERVISOR";
+        } else if (machine.getManagerId() != null) {
+            status = "PENDING MANAGER";
+        } else {
+            status = "COMPLETED";
+        }
+        log.info("[CHECKLIST] responsible save — supervisorId={} managerId={} → status={}",
+                machine.getSupervisorId(), machine.getManagerId(), status);
+
+        record.setChecklistStatus(status);
+        record.setRecheck(true);   // คง true ไว้ เพื่อให้นับเป็นงานตรวจตามรอบ (KPI)
 
         List<Long> checklistIds = parseChecklistIds(dto.getMachineChecklist());
 
@@ -152,7 +162,7 @@ public class ChecklistService {
 
         Mono<Void> updateMachine = template.update(Machine.class)
                 .matching(Query.query(Criteria.where("id").is(machine.getId())))
-                .apply(Update.update("check_status", record.getChecklistStatus())
+                .apply(Update.update("check_status", status)
                         .set("machine_status", dto.getMachineStatus()))
                 .then();
 
