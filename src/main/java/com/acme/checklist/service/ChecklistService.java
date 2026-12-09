@@ -130,18 +130,14 @@ public class ChecklistService {
 
         // ไม่มี supervisor และ manager → ข้ามขั้นอนุมัติ ไป COMPLETED เลย
         String status;
-        if (machine.getSupervisorId() != null) {
-            status = "PENDING SUPERVISOR";
-        } else if (machine.getManagerId() != null) {
-            status = "PENDING MANAGER";
-        } else {
-            status = "COMPLETED";
-        }
+        if (machine.getSupervisorId() != null)   status = "PENDING SUPERVISOR";
+        else if (machine.getManagerId() != null) status = "PENDING MANAGER";
+        else                                     status = "COMPLETED";
         log.info("[CHECKLIST] responsible save — supervisorId={} managerId={} → status={}",
                 machine.getSupervisorId(), machine.getManagerId(), status);
 
         record.setChecklistStatus(status);
-        record.setRecheck(true);   // คง true ไว้ เพื่อให้นับเป็นงานตรวจตามรอบ (KPI)
+        record.setRecheck(true);   // คง true ไว้ → นับเป็นงานตรวจตามรอบ (KPI)
 
         List<Long> checklistIds = parseChecklistIds(dto.getMachineChecklist());
 
@@ -162,7 +158,7 @@ public class ChecklistService {
 
         Mono<Void> updateMachine = template.update(Machine.class)
                 .matching(Query.query(Criteria.where("id").is(machine.getId())))
-                .apply(Update.update("check_status", status)
+                .apply(Update.update("check_status", record.getChecklistStatus())
                         .set("machine_status", dto.getMachineStatus()))
                 .then();
 
@@ -813,24 +809,22 @@ public class ChecklistService {
     }
 
     // =========================================================================
-    //  STATS MAPPING — ใช้ ChecklistStatsDTO เดิม (ไม่แก้ DTO)
+    //  STATS MAPPING
     //
     //  ความหมายของ field:
+    //    checkAll                   = ต้องตรวจ (เป้า KPI)                         ← เพิ่มใหม่
+    //    offCycle                   = ตรวจนอกรอบ (ไม่นับ KPI และไม่ใช่ auto)      ← เพิ่มใหม่
     //    weeklyCheckDone            = อนุมัติแล้ว (COMPLETED)
     //    weeklyCheckWaitLeader      = รอหัวหน้า
     //    weeklyCheckWaitManager     = รอผู้จัดการ
-    //    weeklyCheckPercent         = ตรวจแล้ว ÷ ต้องตรวจ   (= ตาราง KPI)
+    //    weeklyCheckPercent         = ตรวจแล้ว ÷ ต้องตรวจ   (= ตาราง KPI, เกิน 100 ได้ถ้าตรวจเกินเป้า)
     //    weeklyApprovePercent       = อนุมัติแล้ว ÷ ตรวจแล้ว
-    //    notCheckDone               = ขาดตรวจ (ต้องตรวจ − ตรวจแล้ว)
+    //    notCheckDone               = ขาดตรวจ (ต้องตรวจ − ตรวจแล้ว, ไม่ติดลบ)
     //    notCheckDoneNotCheck       = ระบบบันทึกว่าไม่ได้ทำ (Automatic recording)
-    //    notCheckApprovePercent     = % ขาดตรวจ (ขาดตรวจ ÷ ต้องตรวจ)
+    //    notCheckApprovePercent     = % ขาดตรวจ = 100 − % ตรวจแล้ว (รวมกันได้ 100 พอดี, ไม่ติดลบ)
     //    notCheckWaitLeader/Manager = 0, notCheckApprovePercentFinal = null (ไม่ใช้แล้ว)
     //
-    //  frontend คำนวณต่อได้:
-    //    ตรวจแล้ว    = weeklyCheckDone + weeklyCheckWaitLeader + weeklyCheckWaitManager
-    //    ต้องตรวจ    = ตรวจแล้ว + notCheckDone
-    //    ตรวจนอกรอบ = dailyUse − ตรวจแล้ว − notCheckDoneNotCheck
-    //    ไม่มี KPI เดือนนั้น ⇔ weeklyCheckPercent == null
+    //  ไม่มี KPI เดือนนั้น ⇔ checkAll == 0 ⇔ weeklyCheckPercent == null
     // =========================================================================
 
     private ChecklistStatsDTO mapRowToStatsDTO(io.r2dbc.spi.Row row, int year) {
@@ -841,21 +835,27 @@ public class ChecklistService {
         long checked     = approved + waitLeader + waitManager;
         long missed      = Math.max(checkAll - checked, 0);
 
+        Integer checkPct  = statsPct(checked, checkAll);
+        // คิดจาก % ตรวจแล้ว แทนการปัดเศษแยก → สองค่ารวมกันได้ 100 เสมอ (ไม่มี 99 / 101)
+        Integer missedPct = checkPct == null ? null : Math.max(100 - checkPct, 0);
+
         return ChecklistStatsDTO.builder()
                 .department(row.get("department", String.class))
                 .month(row.get("month", Integer.class))
                 .year(year)
+                .checkAll(checkAll)
+                .offCycle(statsLong(row, "off_cycle"))
                 .dailyUse(statsLong(row, "daily_use"))
                 .weeklyCheckDone(approved)
                 .weeklyCheckWaitLeader(waitLeader)
                 .weeklyCheckWaitManager(waitManager)
-                .weeklyCheckPercent(statsPct(checked, checkAll))
+                .weeklyCheckPercent(checkPct)
                 .weeklyApprovePercent(statsPct(approved, checked))
                 .notCheckDone(missed)
                 .notCheckDoneNotCheck(statsLong(row, "auto_not_performed"))
                 .notCheckWaitLeader(0L)
                 .notCheckWaitManager(0L)
-                .notCheckApprovePercent(statsPct(missed, checkAll))
+                .notCheckApprovePercent(missedPct)
                 .notCheckApprovePercentFinal(null)
                 .build();
     }

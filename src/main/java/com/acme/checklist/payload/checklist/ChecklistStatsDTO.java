@@ -5,6 +5,10 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+/**
+ * สถิติ checklist รายเดือน ต่อแผนก — ความหมายของแต่ละ field ดู ChecklistService → STATS MAPPING
+ * department = "__ALL__" คือแถวรวมทุกแผนก, "UNASSIGNED" คือไม่ระบุแผนก
+ */
 @Data
 @Builder
 @NoArgsConstructor
@@ -13,6 +17,12 @@ public class ChecklistStatsDTO {
     private String department;
     private Integer month;
     private Integer year;
+
+    /** ต้องตรวจ (เป้า KPI) — 0 = เดือนนั้นไม่มี KPI */
+    private Long checkAll;
+    /** ตรวจนอกรอบ (ตรวจจริงแต่ไม่นับ KPI และไม่ใช่บันทึกอัตโนมัติ) */
+    private Long offCycle;
+
     private Long dailyUse;
     private Long weeklyCheckDone;
     private Long weeklyCheckWaitLeader;
