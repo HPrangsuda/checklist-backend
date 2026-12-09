@@ -599,13 +599,8 @@ public class CalibrationScheduler {
 
     private Mono<Void> sendToMembers(Map<Long, List<CalibrationRecord>> rawByPerson, Role role) {
 
-        // เรียงตาม due date ก่อนเสมอ
-        Comparator<CalibrationRecord> order = Comparator
-                .comparing(CalibrationRecord::getDueDate)
-                .thenComparing(CalibrationRecord::getMachineCode, Comparator.nullsLast(Comparator.naturalOrder()));
-        Map<Long, List<CalibrationRecord>> byPerson = new HashMap<>();
-        rawByPerson.forEach((id, recs) -> byPerson.put(id, recs.stream().sorted(order).toList()));
-
+        // เรียงตามแผนก → due date ทำหลัง resolve ชื่อแผนก (ดูด้านล่าง)
+        Map<Long, List<CalibrationRecord>> byPerson = rawByPerson;
         Set<Long> memberIds = byPerson.keySet();
         log.info("[SEND][{}] Recipients={}", role, memberIds.size());
 
@@ -628,10 +623,16 @@ public class CalibrationScheduler {
                     SendStats stats = new SendStats();
                     LocalDate today = LocalDate.now(ZONE);
 
-                    return resolveResponsibleNames(byPerson, role)
-                            .flatMap(responsible -> Mono.when(
-                                    sendEmails(members, byPerson, role, today, stats, responsible),
-                                    sendLarkMessages(members, byPerson, role, today, stats, responsible)))
+                    return Mono.zip(resolveResponsibleNames(byPerson, role), resolveDepartmentLabels(byPerson, role))
+                            .flatMap(labels -> {
+                                Map<Long, String> responsible = labels.getT1();
+                                Map<Long, String> depts       = labels.getT2();
+                                // แบ่งตามแผนก: เรียงแผนก → due date → machine code
+                                Map<Long, List<CalibrationRecord>> sorted = sortByDepartment(byPerson, depts);
+                                return Mono.when(
+                                        sendEmails(members, sorted, role, today, stats, responsible, depts),
+                                        sendLarkMessages(members, sorted, role, today, stats, responsible, depts));
+                            })
                             .doFinally(signal -> log.info(
                                     "[SEND][{}] SUMMARY members={} | email ok={} fail={} skip={} | lark cards ok={} fail={} | lark members skip={}",
                                     role, members.size(),
@@ -647,7 +648,8 @@ public class CalibrationScheduler {
                                   Role role,
                                   LocalDate today,
                                   SendStats stats,
-                                  Map<Long, String> responsible) {
+                                  Map<Long, String> responsible,
+                                  Map<Long, String> depts) {
         String subject = "Calibration Due Date Reminder - " + today.format(DateTimeFormatter.ISO_DATE);
 
         return Flux.fromIterable(members)
@@ -661,7 +663,7 @@ public class CalibrationScheduler {
                         return Mono.empty();
                     }
 
-                    String content = buildEmailContent(records, today, responsible);
+                    String content = buildEmailContent(records, today, responsible, depts);
 
                     return emailService.sendReminder(member.getEmail(), subject, content)
                             .retryWhen(retrySpec("email memberId=" + member.getId()))
@@ -687,7 +689,8 @@ public class CalibrationScheduler {
                                         Role role,
                                         LocalDate today,
                                         SendStats stats,
-                                        Map<Long, String> responsible) {
+                                        Map<Long, String> responsible,
+                                        Map<Long, String> depts) {
 
         // key = เบอร์แบบตัวเลขล้วน (ใช้เทียบกับผลจาก Lark), เบอร์เดียวอาจมีหลาย member
         Map<String, List<Long>> memberIdsByMobileKey = new LinkedHashMap<>();
@@ -744,21 +747,25 @@ public class CalibrationScheduler {
                                         + "(check app availability scope / mobile in Lark directory) — skipped", role, memberId);
                                 return Mono.empty();
                             }
-                            return sendLarkCards(openId, memberId, byPerson.get(memberId), role, today, stats, responsible);
+                            return sendLarkCards(openId, memberId, byPerson.get(memberId), role, today, stats, responsible, depts);
                         }, SEND_CONCURRENCY)
                         .then());
     }
 
     private Mono<Void> sendLarkCards(String openId, Long memberId, List<CalibrationRecord> records,
                                      Role role, LocalDate today, SendStats stats,
-                                     Map<Long, String> responsible) {
+                                     Map<Long, String> responsible,
+                                     Map<Long, String> depts) {
         List<List<CalibrationRecord>> pages = partition(records, MAX_RECORDS_PER_CARD);
+        // จำนวนรายการต่อแผนก (ทั้งหมดของคนนี้ ไม่ใช่แค่การ์ดหน้านี้)
+        Map<String, Long> deptCounts = records.stream()
+                .collect(Collectors.groupingBy(r -> departmentOf(r, depts), Collectors.counting()));
         int totalPages = pages.size();
 
         return Flux.range(0, totalPages)
                 .concatMap(i -> {
                     int page = i + 1;
-                    String card = buildLarkCard(pages.get(i), role, page, totalPages, records.size(), today, responsible);
+                    String card = buildLarkCard(pages.get(i), role, page, totalPages, records.size(), today, responsible, depts, deptCounts);
                     // uuid คงที่ต่อ (วัน, role, member, หน้า) → retry หลัง timeout จะไม่ส่งซ้ำ
                     String dedupeKey = idempotencyKey(today, role, memberId, page);
 
@@ -831,31 +838,119 @@ public class CalibrationScheduler {
     }
 
     // ======================================================================
+    // แผนกของแต่ละรายการ (ใช้แบ่งกลุ่มใน Email / Lark)
+    // machine.department (department_code) → ตาราง department → "ชื่อแผนก - division"
+    // ======================================================================
+
+    private static final String UNASSIGNED_DEPT = "ไม่ระบุแผนก";
+
+    /** คืน map: record id → ชื่อแผนก (หาไม่เจอ = ไม่มีใน map → แสดงเป็น "ไม่ระบุแผนก") */
+    private Mono<Map<Long, String>> resolveDepartmentLabels(Map<Long, List<CalibrationRecord>> byPerson, Role role) {
+        Map<Long, CalibrationRecord> recordsById = distinctRecords(byPerson);
+        Set<String> codes = recordsById.values().stream()
+                .map(CalibrationRecord::getMachineCode)
+                .filter(Objects::nonNull)
+                .collect(Collectors.toSet());
+        if (codes.isEmpty()) return Mono.just(new HashMap<>());
+
+        LocalDate today = LocalDate.now(ZONE);
+
+        return template.select(Query.query(Criteria.where("machine_code").in(codes)), Machine.class)
+                .filter(m -> m.getMachineCode() != null
+                        && isNotifiableMachine(m, today)
+                        && m.getDepartment() != null && !m.getDepartment().isBlank())
+                // machine_code ซ้ำ → ใช้แถวแรกที่ยังใช้งาน
+                .collect(() -> new HashMap<String, String>(),
+                        (acc, m) -> acc.putIfAbsent(m.getMachineCode(), m.getDepartment().trim()))
+                .flatMap(deptCodeByMachine -> {
+                    Set<String> deptCodes = new HashSet<>(deptCodeByMachine.values());
+                    Mono<Map<String, String>> labelByCodeMono = deptCodes.isEmpty()
+                            ? Mono.just(Map.of())
+                            : template.select(Query.query(Criteria.where("department_code").in(deptCodes)), Department.class)
+                            .filter(d -> d.getDepartmentCode() != null)
+                            .collect(() -> new HashMap<String, String>(),
+                                    (acc, d) -> acc.putIfAbsent(d.getDepartmentCode(), departmentLabel(d)));
+
+                    return labelByCodeMono.map(labelByCode -> {
+                        Map<Long, String> out = new HashMap<>();
+                        recordsById.forEach((id, r) -> {
+                            String code = deptCodeByMachine.get(r.getMachineCode());
+                            // ไม่พบในตาราง department → ใช้รหัสแผนกแทน
+                            if (code != null) out.put(id, labelByCode.getOrDefault(code, code));
+                        });
+                        return out;
+                    });
+                })
+                .onErrorResume(e -> {
+                    log.warn("[SEND][{}] Cannot load departments — sending without grouping: {}", role, e.getMessage());
+                    return Mono.just(new HashMap<>());
+                });
+    }
+
+    /** "ชื่อแผนก - division" (แบบเดียวกับ MachineService.buildDeptLabel) */
+    private String departmentLabel(Department d) {
+        String name = d.getDepartment() != null && !d.getDepartment().isBlank()
+                ? d.getDepartment().trim() : d.getDepartmentCode();
+        return d.getDivision() != null && !d.getDivision().isBlank() ? name + " - " + d.getDivision().trim() : name;
+    }
+
+    private String departmentOf(CalibrationRecord r, Map<Long, String> depts) {
+        String d = r.getId() != null ? depts.get(r.getId()) : null;
+        return (d == null || d.isBlank()) ? UNASSIGNED_DEPT : d;
+    }
+
+    /** เรียง: แผนก (ไม่ระบุแผนกไว้ท้าย) → due date → machine code */
+    private Map<Long, List<CalibrationRecord>> sortByDepartment(Map<Long, List<CalibrationRecord>> byPerson, Map<Long, String> depts) {
+        Comparator<CalibrationRecord> order = Comparator
+                .comparing(((CalibrationRecord r) -> UNASSIGNED_DEPT.equals(departmentOf(r, depts))))
+                .thenComparing(r -> departmentOf(r, depts))
+                .thenComparing(CalibrationRecord::getDueDate)
+                .thenComparing(CalibrationRecord::getMachineCode, Comparator.nullsLast(Comparator.naturalOrder()));
+        Map<Long, List<CalibrationRecord>> out = new HashMap<>();
+        byPerson.forEach((id, recs) -> out.put(id, recs.stream().sorted(order).toList()));
+        return out;
+    }
+
+    /** records ที่เรียงตามแผนกแล้ว → แผนก → รายการ (คงลำดับเดิม) */
+    private Map<String, List<CalibrationRecord>> groupByDepartment(List<CalibrationRecord> records, Map<Long, String> depts) {
+        Map<String, List<CalibrationRecord>> out = new LinkedHashMap<>();
+        records.forEach(r -> out.computeIfAbsent(departmentOf(r, depts), k -> new ArrayList<>()).add(r));
+        return out;
+    }
+
+    // ======================================================================
     // Content builders
     // ======================================================================
 
-    private String buildEmailContent(List<CalibrationRecord> records, LocalDate today, Map<Long, String> responsible) {
+    private String buildEmailContent(List<CalibrationRecord> records, LocalDate today,
+                                     Map<Long, String> responsible, Map<Long, String> depts) {
         StringBuilder html = new StringBuilder();
         html.append("<html><body>")
                 .append("<h2>Calibration Due Date Reminder</h2>")
-                .append("<p>The following calibrations are due within the next ").append(DUE_WITHIN_DAYS).append(" days:</p>")
-                .append("<table border='1' cellpadding='10' cellspacing='0' style='border-collapse: collapse;'>")
-                .append("<thead><tr style='background-color: #f2f2f2;'>")
-                .append("<th>Machine Code</th><th>Machine Name</th><th>Responsible Person</th><th>Due Date</th><th>Days Remaining</th>")
-                .append("</tr></thead><tbody>");
+                .append("<p>The following calibrations are due within the next ").append(DUE_WITHIN_DAYS).append(" days:</p>");
 
-        for (CalibrationRecord r : records) {
-            DueStatus s = dueStatus(r.getDueDate(), today);
-            html.append("<tr>")
-                    .append("<td>").append(escapeHtml(r.getMachineCode())).append("</td>")
-                    .append("<td>").append(escapeHtml(r.getMachineName())).append("</td>")
-                    .append("<td>").append(escapeHtml(responsibleOf(r, responsible))).append("</td>")
-                    .append("<td>").append(r.getDueDate().format(FMT)).append("</td>")
-                    .append("<td>").append(s.emoji()).append(' ').append(escapeHtml(s.label())).append("</td>")
-                    .append("</tr>");
-        }
+        // records เรียงตามแผนกมาแล้ว → แยกเป็นตารางละแผนก
+        groupByDepartment(records, depts).forEach((dept, list) -> {
+            html.append("<h3 style='margin-bottom: 6px;'>🏢 ").append(escapeHtml(dept))
+                    .append(" (").append(list.size()).append(")</h3>")
+                    .append("<table border='1' cellpadding='10' cellspacing='0' style='border-collapse: collapse;'>")
+                    .append("<thead><tr style='background-color: #f2f2f2;'>")
+                    .append("<th>Machine Code</th><th>Machine Name</th><th>Responsible Person</th><th>Due Date</th><th>Days Remaining</th>")
+                    .append("</tr></thead><tbody>");
+            for (CalibrationRecord r : list) {
+                DueStatus st = dueStatus(r.getDueDate(), today);
+                html.append("<tr>")
+                        .append("<td>").append(escapeHtml(r.getMachineCode())).append("</td>")
+                        .append("<td>").append(escapeHtml(r.getMachineName())).append("</td>")
+                        .append("<td>").append(escapeHtml(responsibleOf(r, responsible))).append("</td>")
+                        .append("<td>").append(r.getDueDate().format(FMT)).append("</td>")
+                        .append("<td>").append(st.emoji()).append(' ').append(escapeHtml(st.label())).append("</td>")
+                        .append("</tr>");
+            }
+            html.append("</tbody></table>");
+        });
 
-        html.append("</tbody></table><br>")
+        html.append("<br>")
                 .append("<p><strong>Note:</strong>")
                 .append(" 🔴 Overdue or due within ").append(RED_WITHIN_DAYS).append(" days &nbsp;")
                 .append(" 🟡 Due within ").append(YELLOW_WITHIN_DAYS).append(" days &nbsp;")
@@ -867,20 +962,29 @@ public class CalibrationScheduler {
 
     private String buildLarkCard(List<CalibrationRecord> records, Role role,
                                  int page, int totalPages, int totalCount, LocalDate today,
-                                 Map<Long, String> responsible) {
+                                 Map<Long, String> responsible, Map<Long, String> depts,
+                                 Map<String, Long> deptCounts) {
 
         String title = totalPages > 1
                 ? role.cardTitle + " (" + page + "/" + totalPages + ")"
                 : role.cardTitle;
 
-        String summary = "📅 วันที่: " + today.format(FMT) + " | 🔔 รายการที่ต้องดำเนินการ " + totalCount + " รายการ";
+        String summary = "📅 วันที่: " + today.format(FMT) + " | 🔔 รายการที่ต้องดำเนินการ " + totalCount + " รายการ"
+                + " | 🏢 " + deptCounts.size() + " แผนก";
 
+        // records เรียงตามแผนกมาแล้ว → ใส่หัวแผนกทุกครั้งที่แผนกเปลี่ยน (รวมต้นการ์ดหน้าถัดไป)
         List<String> rows = new ArrayList<>();
+        String currentDept = null;
         for (CalibrationRecord r : records) {
-            DueStatus s = dueStatus(r.getDueDate(), today);
+            String dept = departmentOf(r, depts);
+            if (!dept.equals(currentDept)) {
+                currentDept = dept;
+                rows.add(markdownElement("**🏢 " + dept + "** (" + deptCounts.getOrDefault(dept, 0L) + " รายการ)"));
+            }
+            DueStatus st = dueStatus(r.getDueDate(), today);
             String content = "**" + nullToDash(r.getMachineCode()) + " - " + nullToDash(r.getMachineName()) + "**\n"
                     + "👤 ผู้รับผิดชอบ: " + responsibleOf(r, responsible) + "\n"
-                    + "<font color='" + s.color() + "'>Due: " + r.getDueDate().format(FMT) + " (" + s.label() + ")</font>";
+                    + "<font color='" + st.color() + "'>Due: " + r.getDueDate().format(FMT) + " (" + st.label() + ")</font>";
             rows.add("{\"tag\":\"column_set\",\"flex_mode\":\"none\",\"background_style\":\"grey\","
                     + "\"columns\":[{\"tag\":\"column\",\"width\":\"weighted\",\"weight\":1,"
                     + "\"elements\":[" + markdownElement(content) + "]}]}");
