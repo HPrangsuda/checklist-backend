@@ -33,7 +33,7 @@ import java.util.stream.Collectors;
  *  - สถานะอื่น / เครื่องถูกลบ             → ลบแถวนั้นออกจาก Lark ทันที
  *
  * เรียก {@link #syncMachine(Long)} หลังจุดที่เปลี่ยน machine_status (MachineService, ChecklistService)
- * และมี {@link #reconcile()} ทุก 30 นาที + ตอนเริ่มระบบ เป็นตาข่ายกันพลาด
+ * และมี {@link #reconcile(boolean)} ทุก 30 นาที + ตอนเริ่มระบบ เป็นตาข่ายกันพลาด
  * (เช่น Lark ล่มตอนบันทึก หรือมีโค้ดจุดอื่นเปลี่ยนสถานะโดยไม่ได้เรียก sync)
  *
  * ตารางใน Lark ต้องมีคอลัมน์ key "app id" (ข้อความ) — ถ้าไม่มี จะใช้ "รหัสเครื่องจักร" แทน
@@ -56,8 +56,13 @@ public class MachineMaintenanceLarkSync {
     @Value("${lark.maintenance.table-id:tblveHZI0gKnyZ8N}")
     private String tableId;
 
-    /** ปิดการซิงก์ได้ (เช่น เครื่อง dev) โดยไม่ต้องแก้โค้ด */
-    @Value("${lark.maintenance.enabled:true}")
+    /**
+     * ค่าเริ่มต้น = ปิด → รันในเครื่อง local จะไม่ไปแตะตาราง Lark จริง
+     * เปิดเฉพาะ server จริง: lark.maintenance.enabled=true (เช่นใน application-prod.yml)
+     * สำคัญ: reconcile จะ "ลบ" แถวที่ไม่มีในฐานข้อมูลที่แอปต่ออยู่ → ถ้าเปิดบน local ที่ใช้ฐานคนละชุด
+     *        แถวของ production อาจถูกลบ
+     */
+    @Value("${lark.maintenance.enabled:false}")
     private boolean enabled;
 
     private static final ZoneId ZONE = ZoneId.of("Asia/Bangkok");
@@ -71,6 +76,10 @@ public class MachineMaintenanceLarkSync {
     private static final String F_APP_ID       = "app id";
     private static final String F_CODE         = "รหัสเครื่องจักร";
     private static final String F_NAME         = "ชื่อเครื่องจักร";
+    private static final String F_GROUP        = "กลุ่ม";
+    private static final String F_TYPE         = "ประเภท";
+    private static final String F_BU           = "หน่วยธุรกิจ";
+    private static final String F_REGISTERED   = "วันที่ลงทะเบียน";
     private static final String F_DEPARTMENT   = "แผนก";
     private static final String F_RESPONSIBLE  = "ผู้รับผิดชอบ";
     private static final String F_STATUS       = "สถานะเครื่องจักร";
@@ -112,20 +121,33 @@ public class MachineMaintenanceLarkSync {
                 .then();
     }
 
-    /** ทำให้ตาราง Lark ตรงกับฐานข้อมูลทั้งหมด — ทุก 30 นาที */
+    /**
+     * ตาข่ายกันพลาด ทุก 30 นาที — อ่านอย่างเดียว ถ้าตรงกันอยู่แล้วจะไม่เขียนอะไรลง Lark
+     * เขียนเฉพาะ: เพิ่มเครื่องที่ขาด / ลบแถวที่ไม่ควรอยู่ (กรณีบันทึกตอน Lark ล่ม หรือเปลี่ยนสถานะจากจุดอื่น)
+     */
     @Scheduled(cron = "0 */30 * * * *", zone = "Asia/Bangkok")
     @SchedulerLock(name = "LARK_MAINTENANCE_RECONCILE", lockAtLeastFor = "PT1M", lockAtMostFor = "PT20M")
     public void reconcileScheduled() {
-        reconcile().subscribe();
+        reconcile(false).subscribe();
     }
 
     /** ตอนเริ่มระบบ: ดันเครื่องที่ซ่อมอยู่แล้วขึ้น Lark (ครั้งแรก) + เก็บกวาดแถวค้าง */
     @EventListener(ApplicationReadyEvent.class)
     public void reconcileOnStartup() {
-        reconcile().delaySubscription(Duration.ofSeconds(30)).subscribe();
+        if (!enabled) {
+            log.info("[LARK-MAINT] disabled (lark.maintenance.enabled=false) — no sync to Lark table {}", tableId);
+            return;
+        }
+        log.info("[LARK-MAINT] enabled — syncing UNDER MAINTENANCE machines to Lark table {}", tableId);
+        // ครั้งเดียวต่อการ deploy: อัปเดตทุกแถว → คอลัมน์ที่เพิ่มใหม่ / ข้อมูลที่ค้างเก่าถูกเติมให้ครบ
+        reconcile(true).delaySubscription(Duration.ofSeconds(30)).subscribe();
     }
 
-    public Mono<Void> reconcile() {
+    /**
+     * @param refreshExisting true = อัปเดตแถวที่มีอยู่แล้วด้วย (ตอนเริ่มระบบ)
+     *                        false = แตะเฉพาะแถวที่ขาด / เกิน (รอบทุก 30 นาที)
+     */
+    public Mono<Void> reconcile(boolean refreshExisting) {
         if (!enabled) return Mono.empty();
         long started = System.currentTimeMillis();
 
@@ -150,12 +172,26 @@ public class MachineMaintenanceLarkSync {
                             .concatMap(id -> blocking(() -> { larkService.deleteRecord(baseToken, tableId, id); return id; })
                                     .onErrorResume(e -> { log.warn("[LARK-MAINT] reconcile delete {} failed: {}", id, e.getMessage()); return Mono.empty(); }))
                             .count()
-                            .flatMap(deleted -> Flux.fromIterable(machines)
-                                    .concatMap(m -> upsert(m).thenReturn(1)
-                                            .onErrorResume(e -> { log.warn("[LARK-MAINT] reconcile upsert {} failed: {}", m.getMachineCode(), e.getMessage()); return Mono.empty(); }))
-                                    .count()
-                                    .doOnNext(upserted -> log.info("[LARK-MAINT] reconcile done in {} ms — under maintenance={}, upserted={}, removed={}",
-                                            System.currentTimeMillis() - started, machines.size(), upserted, deleted)));
+                            // เพิ่มเฉพาะเครื่องที่ยังไม่มีแถวใน Lark — แถวที่มีอยู่แล้วไม่แตะ
+                            // (อัปเดตแถวเกิดเฉพาะตอนบันทึกเครื่องจริง ผ่าน syncMachine)
+                            .flatMap(deleted -> {
+                                Set<String> existing = new HashSet<>(keyByRecord.values());
+                                List<Machine> missing = machines.stream()
+                                        .filter(m -> refreshExisting || !existing.contains(keyOf(m)))
+                                        .toList();
+                                return Flux.fromIterable(missing)
+                                        .concatMap(m -> upsert(m).thenReturn(1)
+                                                .onErrorResume(e -> { log.warn("[LARK-MAINT] reconcile add {} failed: {}", m.getMachineCode(), e.getMessage()); return Mono.empty(); }))
+                                        .count()
+                                        .doOnNext(added -> {
+                                            if (added > 0 || deleted > 0) {
+                                                log.info("[LARK-MAINT] reconcile done in {} ms — under maintenance={}, added/updated={}, removed={}",
+                                                        System.currentTimeMillis() - started, machines.size(), added, deleted);
+                                            } else {
+                                                log.debug("[LARK-MAINT] reconcile: Lark table already in sync ({} machines)", machines.size());
+                                            }
+                                        });
+                            });
                 })
                 .then()
                 .onErrorResume(e -> {
@@ -183,7 +219,11 @@ public class MachineMaintenanceLarkSync {
                     values.put(F_APP_ID,       String.valueOf(m.getId()));
                     values.put(F_CODE,         m.getMachineCode());
                     values.put(F_NAME,         m.getMachineName());
+                    values.put(F_GROUP,        m.getMachineGroupId());   // รหัส (เหมือนตารางเครื่องจักรหลัก)
+                    values.put(F_TYPE,         m.getMachineTypeId());
+                    values.put(F_BU,           m.getBusinessUnit());
                     values.put(F_DEPARTMENT,   t.getT2());
+                    values.put(F_REGISTERED,   m.getRegisterDate());
                     values.put(F_RESPONSIBLE,  m.getResponsiblePersonName());
                     values.put(F_STATUS,       m.getMachineStatus());
                     values.put(F_CHECK_STATUS, m.getCheckStatus());
