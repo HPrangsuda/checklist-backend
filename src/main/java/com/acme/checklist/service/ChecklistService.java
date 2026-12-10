@@ -47,6 +47,7 @@ public class ChecklistService {
     private final ObjectMapper objectMapper;
     private final FileStorageService fileStorageService;
     private final KpiService kpiService;
+    private final MachineMaintenanceLarkSync maintenanceLarkSync;
 
     private static final ZoneId ZONE = ZoneId.of("Asia/Bangkok");
 
@@ -166,6 +167,7 @@ public class ChecklistService {
                 .then(commonService.save(record, ChecklistRecord.class))
                 .flatMap(saved ->
                         updateMachine
+                                .then(maintenanceLarkSync.syncMachine(machine.getId()))   // machine_status อาจเปลี่ยน
                                 .then(kpiService.recalculateKpiForPerson(memberId))
                                 .then(Mono.just(ApiResponse.<Void>success("MS001")))
                 );
@@ -193,6 +195,7 @@ public class ChecklistService {
 
         return commonService.save(record, ChecklistRecord.class)
                 .then(updateMachine)
+                .then(maintenanceLarkSync.syncMachine(machine.getId()))   // machine_status อาจเปลี่ยน
                 .then(Mono.just(ApiResponse.<Void>success("MS001")));
     }
 

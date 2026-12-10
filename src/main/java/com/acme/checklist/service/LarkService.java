@@ -400,6 +400,147 @@ public class LarkService {
     }
 
     // ======================================================================
+    // Generic Bitable — ใช้กับตารางใดก็ได้ (ระบุ base token + table id เอง)
+    // ใช้โดย MachineMaintenanceLarkSync (ตารางเครื่องที่อยู่ระหว่างซ่อม)
+    // ทุกเมธอดเป็น blocking → caller ต้องเรียกบน Schedulers.boundedElastic()
+    // ======================================================================
+
+    /** ชื่อคอลัมน์ → ชนิด (1 ข้อความ, 2 ตัวเลข, 3 ตัวเลือกเดียว, 5 วันที่, …) */
+    public Map<String, Integer> listFieldTypes(String baseToken, String table) throws Exception {
+        Map<String, Integer> out = new LinkedHashMap<>();
+        String pageToken = null;
+        do {
+            ListAppTableFieldReq.Builder b = ListAppTableFieldReq.newBuilder()
+                    .appToken(baseToken).tableId(table).pageSize(100);
+            if (pageToken != null) b.pageToken(pageToken);
+
+            ListAppTableFieldResp resp = client.bitable().appTableField().list(b.build());
+            if (!resp.success()) {
+                throw new LarkApiException("bitable.field.list", resp.getCode(), resp.getMsg(), resp.getRequestId());
+            }
+            var data = resp.getData();
+            if (data == null || data.getItems() == null) break;
+            for (var f : data.getItems()) {
+                if (f.getFieldName() != null) out.put(f.getFieldName(), f.getType());
+            }
+            pageToken = Boolean.TRUE.equals(data.getHasMore()) ? data.getPageToken() : null;
+        } while (pageToken != null);
+        return out;
+    }
+
+    /** record id ทุกแถวที่ fieldName = value (ปกติมีแถวเดียว; มีหลายแถว = ข้อมูลซ้ำ) */
+    public List<String> findRecordIds(String baseToken, String table, String fieldName, String value) throws Exception {
+        List<String> ids = new ArrayList<>();
+        String pageToken = null;
+        do {
+            SearchAppTableRecordReq.Builder b = SearchAppTableRecordReq.newBuilder()
+                    .appToken(baseToken).tableId(table).pageSize(500)
+                    .searchAppTableRecordReqBody(SearchAppTableRecordReqBody.newBuilder()
+                            .fieldNames(new String[]{fieldName})
+                            .filter(FilterInfo.newBuilder()
+                                    .conjunction("and")
+                                    .conditions(new Condition[]{
+                                            Condition.newBuilder().fieldName(fieldName).operator("is")
+                                                    .value(new String[]{value}).build()})
+                                    .build())
+                            .build());
+            if (pageToken != null) b.pageToken(pageToken);
+
+            SearchAppTableRecordResp resp = client.bitable().appTableRecord().search(b.build());
+            if (!resp.success()) {
+                throw new LarkApiException("bitable.record.search", resp.getCode(), resp.getMsg(), resp.getRequestId());
+            }
+            var data = resp.getData();
+            if (data == null || data.getItems() == null) break;
+            for (AppTableRecord r : data.getItems()) ids.add(r.getRecordId());
+            pageToken = Boolean.TRUE.equals(data.getHasMore()) ? data.getPageToken() : null;
+        } while (pageToken != null);
+        return ids;
+    }
+
+    /** ทุกแถวในตาราง: record id → ค่าข้อความของ keyField (ใช้ตอน reconcile) */
+    public Map<String, String> listRecordKeys(String baseToken, String table, String keyField) throws Exception {
+        Map<String, String> out = new LinkedHashMap<>();
+        String pageToken = null;
+        do {
+            SearchAppTableRecordReq.Builder b = SearchAppTableRecordReq.newBuilder()
+                    .appToken(baseToken).tableId(table).pageSize(500)
+                    .searchAppTableRecordReqBody(SearchAppTableRecordReqBody.newBuilder()
+                            .fieldNames(new String[]{keyField})
+                            .build());
+            if (pageToken != null) b.pageToken(pageToken);
+
+            SearchAppTableRecordResp resp = client.bitable().appTableRecord().search(b.build());
+            if (!resp.success()) {
+                throw new LarkApiException("bitable.record.list", resp.getCode(), resp.getMsg(), resp.getRequestId());
+            }
+            var data = resp.getData();
+            if (data == null || data.getItems() == null) break;
+            for (AppTableRecord r : data.getItems()) {
+                Object v = r.getFields() != null ? r.getFields().get(keyField) : null;
+                out.put(r.getRecordId(), cellText(v));
+            }
+            pageToken = Boolean.TRUE.equals(data.getHasMore()) ? data.getPageToken() : null;
+        } while (pageToken != null);
+        return out;
+    }
+
+    public String createRecord(String baseToken, String table, Map<String, Object> fields) throws Exception {
+        CreateAppTableRecordReq req = CreateAppTableRecordReq.newBuilder()
+                .appToken(baseToken).tableId(table)
+                .appTableRecord(AppTableRecord.newBuilder().fields(fields).build())
+                .build();
+        CreateAppTableRecordResp resp = client.bitable().appTableRecord().create(req);
+        if (!resp.success()) {
+            throw new LarkApiException("bitable.record.create", resp.getCode(), resp.getMsg(), resp.getRequestId());
+        }
+        return resp.getData() != null && resp.getData().getRecord() != null
+                ? resp.getData().getRecord().getRecordId() : null;
+    }
+
+    public void updateRecord(String baseToken, String table, String recordId, Map<String, Object> fields) throws Exception {
+        UpdateAppTableRecordReq req = UpdateAppTableRecordReq.newBuilder()
+                .appToken(baseToken).tableId(table).recordId(recordId)
+                .appTableRecord(AppTableRecord.newBuilder().fields(fields).build())
+                .build();
+        UpdateAppTableRecordResp resp = client.bitable().appTableRecord().update(req);
+        if (!resp.success()) {
+            throw new LarkApiException("bitable.record.update", resp.getCode(), resp.getMsg(), resp.getRequestId());
+        }
+    }
+
+    public void deleteRecord(String baseToken, String table, String recordId) throws Exception {
+        DeleteAppTableRecordReq req = DeleteAppTableRecordReq.newBuilder()
+                .appToken(baseToken).tableId(table).recordId(recordId)
+                .build();
+        DeleteAppTableRecordResp resp = client.bitable().appTableRecord().delete(req);
+        if (!resp.success()) {
+            throw new LarkApiException("bitable.record.delete", resp.getCode(), resp.getMsg(), resp.getRequestId());
+        }
+    }
+
+    /** ค่าช่องจาก Bitable → ข้อความ (ช่องข้อความมาเป็น [{text, type}], ตัวเลขมาเป็น Number) */
+    @SuppressWarnings("unchecked")
+    private String cellText(Object v) {
+        if (v == null) return null;
+        if (v instanceof String str) return str.trim();
+        if (v instanceof Number n) {
+            double d = n.doubleValue();
+            return d == Math.rint(d) ? String.valueOf((long) d) : String.valueOf(d);
+        }
+        if (v instanceof List<?> list) {
+            StringBuilder sb = new StringBuilder();
+            for (Object o : list) {
+                if (o instanceof Map<?, ?> m && m.get("text") != null) sb.append(m.get("text"));
+                else if (o != null) sb.append(o);
+            }
+            return sb.toString().trim();
+        }
+        if (v instanceof Map<?, ?> m && m.get("text") != null) return String.valueOf(m.get("text")).trim();
+        return String.valueOf(v).trim();
+    }
+
+    // ======================================================================
     // Helpers
     // ======================================================================
 

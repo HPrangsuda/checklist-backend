@@ -63,6 +63,7 @@ public class MachineService {
     private final KpiService kpiService;
     private final LarkService larkService;
     private final TransactionalOperator tx;
+    private final MachineMaintenanceLarkSync maintenanceLarkSync;
 
     private static final List<String> ACTIVE_STATUSES = MachineStatus.activeDbValues();
 
@@ -104,6 +105,9 @@ public class MachineService {
                                     .flatMap(savedMachine -> createRelatedRecords(savedMachine, resolvedDTO)
                                             .then(Mono.just(savedMachine)))
                                     .as(tx::transactional)
+                                    // สถานะ UNDER MAINTENANCE → เพิ่มลงตาราง Lark (error ไม่ทำให้การสร้างล้ม)
+                                    .flatMap(savedMachine -> maintenanceLarkSync.syncMachine(savedMachine.getId())
+                                            .thenReturn(savedMachine))
                                     .flatMap(savedMachine ->
                                             notifyAdminsNewMachine(savedMachine)
                                                     .onErrorResume(e -> {
@@ -316,7 +320,10 @@ public class MachineService {
                                     : (oldPersonId != null ? kpiService.recalculateKpiForPerson(oldPersonId) : Mono.<Void>empty())
                                     .then(personChanged ? kpiService.recalculateKpiForPerson(newPersonId) : Mono.<Void>empty());
 
-                            return dbWork.then(kpi).then(notify)
+                            // ซิงก์ตาราง Lark ตามสถานะใหม่: UNDER MAINTENANCE → เพิ่ม/อัปเดต, อื่น ๆ → ลบทันที
+                            Mono<Void> larkMaint = maintenanceLarkSync.syncMachine(existing.getId());
+
+                            return dbWork.then(larkMaint).then(kpi).then(notify)
                                     .then(Mono.just(ApiResponse.<Void>success("MS003")));
                         }))
                 .onErrorResume(ThrowException.class, e -> {
@@ -489,11 +496,25 @@ public class MachineService {
     // =========================================================================
 
     public Mono<ApiResponse<Void>> delete(List<Long> ids) {
-        return commonService.auditContext()
+        if (ids == null || ids.isEmpty()) return commonService.auditContext()
                 .flatMap(ctx -> commonService.deleteEntitiesByIds(
                         ids, Machine.class, "MS005", "MS006", "MS007",
                         Machine::getMachineName,
                         names -> postDeleteTask(names, ctx.get("X-Member-Id"), ctx.get("X-Department-Id"))));
+
+        // เก็บข้อมูลเครื่องไว้ก่อนลบ → หลังลบ เอาเครื่องที่หายไปจริงออกจากตาราง Lark
+        return template.select(Query.query(Criteria.where("id").in(ids)), Machine.class).collectList()
+                .flatMap(before -> commonService.auditContext()
+                        .flatMap(ctx -> commonService.deleteEntitiesByIds(
+                                ids, Machine.class, "MS005", "MS006", "MS007",
+                                Machine::getMachineName,
+                                names -> postDeleteTask(names, ctx.get("X-Member-Id"), ctx.get("X-Department-Id"))))
+                        .flatMap(response -> template.select(Query.query(Criteria.where("id").in(ids)), Machine.class)
+                                .map(Machine::getId).collect(java.util.stream.Collectors.toSet())
+                                .flatMap(stillThere -> maintenanceLarkSync.removeMachines(
+                                        before.stream().filter(m -> !stillThere.contains(m.getId())).toList()))
+                                .onErrorResume(e -> { log.warn("Lark maintenance cleanup after delete failed: {}", e.getMessage()); return Mono.empty(); })
+                                .thenReturn(response)));
     }
 
     // =========================================================================
@@ -512,6 +533,7 @@ public class MachineService {
                             .as(tx::transactional);
                     Mono<Void> kpiOld = oldPersonId != null ? kpiService.recalculateKpiForPerson(oldPersonId) : Mono.empty();
                     return dbWork
+                            .then(maintenanceLarkSync.syncMachine(machine.getId()))   // อัปเดตชื่อผู้รับผิดชอบใน Lark
                             .then(kpiOld)
                             .then(kpiService.recalculateKpiForPerson(newPersonId))
                             .then(Mono.just(ApiResponse.<Void>success("MS031")));

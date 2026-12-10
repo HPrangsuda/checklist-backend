@@ -72,6 +72,8 @@ lark:
   base-app-token: BzyAbfBZgaVI6PsUEYAl9aMjgyb
   table-id: tbl7X9Bj8fWLoJYd
   department-table-id: tblFFqgaZGCZSjR4
+  maintenance:
+      enabled: false
 jwt:
   secret: PP/e22h/W97Ahtx26r/fGTAnQQgvwvN7OPyP5Kp7NT0bnYvwSUJZ/DSwG183hkLH
   access-token-expiry: 3600000
