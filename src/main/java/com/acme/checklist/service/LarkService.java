@@ -33,6 +33,9 @@ public class LarkService {
 
     private static final ZoneId ZONE = ZoneId.of("Asia/Bangkok");
 
+    /** ชื่อคอลัมน์ใน Base ที่เก็บ "รหัส - ชื่อ" รวมกัน — ต้องตรงกับใน Lark ทุกตัวอักษร (รวมเว้นวรรค) */
+    private static final String MACHINE_CODE_NAME_COLUMN = "รหัสเครื่องจักร - ชื่อเครื่องจักร";
+
     private static final DateTimeFormatter DATE_TIME_FMT = DateTimeFormatter.ofPattern("dd/MM/yyyy HH:mm").withZone(ZONE);
 
     @Value("${lark.app-id}")
@@ -255,7 +258,8 @@ public class LarkService {
                     fields.put("app id",            String.valueOf(machine.getId()));
                     fields.put("รหัสเครื่องจักร",  nullSafe(machine.getMachineCode()));
                     fields.put("ชื่อเครื่องจักร",  nullSafe(machine.getMachineName()));
-                    fields.put("กลุ่ม",            nullSafe(machine.getMachineGroupId()));
+                    fields.put(MACHINE_CODE_NAME_COLUMN, codeDashName(machine.getMachineCode(), machine.getMachineName()));
+                    fields.put("กลุ่ม",           nullSafe(machine.getMachineGroupId()));
                     fields.put("ประเภท",           nullSafe(machine.getMachineTypeId()));
                     fields.put("แบรนด์",           nullSafe(machine.getBrand()));
                     fields.put("รุ่น",             nullSafe(machine.getModel()));
@@ -273,6 +277,10 @@ public class LarkService {
                                 .toEpochMilli();
                         fields.put("วันที่ลงทะเบียน", timestamp);
                     }
+
+                    // ตัดคอลัมน์ที่ไม่มีใน Base ออก — ถ้ามีแม้แต่ช่องเดียวที่ชื่อไม่ตรง
+                    // Lark จะ reject ทั้ง request ทำให้ รหัส/ชื่อเครื่องจักร ไม่ถูกส่งไปด้วย
+                    fields = keepExistingFields(tableId, fields);
 
                     String recordId = findRecordIdByMachineId(String.valueOf(machine.getId()));
 
@@ -301,6 +309,32 @@ public class LarkService {
 
     public String findRecordIdByMachineId(String machineId) throws Exception {
         return findRecordId(tableId, "app id", machineId, "bitable.machine.search");
+    }
+
+    /** cache ชื่อคอลัมน์ของแต่ละตาราง (table id → ชุดชื่อคอลัมน์) */
+    private final Map<String, Set<String>> fieldNameCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * คืนเฉพาะ field ที่มีคอลัมน์อยู่จริงใน Bitable
+     * ถ้าเจอชื่อที่ไม่รู้จัก จะโหลดรายชื่อคอลัมน์ใหม่ 1 ครั้ง (เผื่อเพิ่งเพิ่มคอลัมน์ใน Base)
+     */
+    private Map<String, Object> keepExistingFields(String table, Map<String, Object> fields) throws Exception {
+        Set<String> existing = fieldNameCache.get(table);
+        if (existing == null || !existing.containsAll(fields.keySet())) {
+            existing = new HashSet<>(listFieldTypes(appToken, table).keySet());
+            fieldNameCache.put(table, existing);
+        }
+
+        Map<String, Object> kept = new HashMap<>();
+        List<String> skipped = new ArrayList<>();
+        for (Map.Entry<String, Object> e : fields.entrySet()) {
+            if (existing.contains(e.getKey())) kept.put(e.getKey(), e.getValue());
+            else skipped.add(e.getKey());
+        }
+        if (!skipped.isEmpty()) {
+            log.warn("[LARK][BASE] table={} skip unknown columns {} — ชื่อคอลัมน์ใน Base ไม่ตรงกับโค้ด", table, skipped);
+        }
+        return kept;
     }
 
     // ======================================================================
@@ -543,6 +577,15 @@ public class LarkService {
     // ======================================================================
     // Helpers
     // ======================================================================
+
+    /** "0520-620-0009" + "ตลับเมตร" → "0520-620-0009 - ตลับเมตร" (ถ้าว่างฝั่งใดฝั่งหนึ่ง ใช้อีกฝั่งอย่างเดียว) */
+    private String codeDashName(String code, String name) {
+        String c = code != null ? code.trim() : "";
+        String n = name != null ? name.trim() : "";
+        if (c.isEmpty()) return n;
+        if (n.isEmpty()) return c;
+        return c + " - " + n;
+    }
 
     private String nullSafe(String value) {
         return value != null ? value : "";
