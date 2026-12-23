@@ -47,7 +47,7 @@ public class MaintenanceService {
     /**
      * Join department ให้ได้ 1 แถวต่อ machine เสมอ
      * (department_code เดียวอาจมีหลาย division ทำให้ record ซ้ำ)
-     * ต้องวางต่อจาก "LEFT JOIN machine m"
+     * ต้องวางต่อจาก machineJoin(...)
      */
     private static final String DEPARTMENT_JOIN =
             "LEFT JOIN LATERAL (\n"
@@ -95,24 +95,39 @@ public class MaintenanceService {
      * false = เห็นทุกสถานะทุกหน้า
      * record ที่ไม่มีเครื่องในตาราง machine จะแสดงเสมอ
      */
-    private static final boolean HIDE_INACTIVE_MACHINES = false;
+    private static final boolean HIDE_INACTIVE_MACHINES = true;
 
     private static final String ACTIVE_MACHINE_STATUSES = "'OPERATIONAL', 'UNDER MAINTENANCE'";
 
     /** label ของกลุ่ม record ที่ไม่มีเครื่อง หรือเครื่องไม่มีแผนก ใน department summary */
     private static final String UNASSIGNED_DEPARTMENT = "Unassigned";
 
-    /** ใช้กับ query ที่ LEFT JOIN machine m แล้ว */
+    /**
+     * Join machine ให้ได้ 1 แถวต่อ record เสมอ
+     * (machine_code เดียวอาจมีหลายแถว เช่น แถวเก่าที่ TRANSFER แล้วกับแถวใหม่ที่ OPERATIONAL
+     *  ถ้า join ตรง ๆ record จะออกมาซ้ำตามจำนวนแถวของเครื่อง)
+     * เลือกแถวที่สถานะ active ก่อน ถ้าไม่มีจึงใช้แถวล่าสุด
+     *
+     * @param rec alias ของ maintenance_record (เช่น "mr", "r")
+     */
+    private static String machineJoin(String rec) {
+        return "LEFT JOIN LATERAL (\n"
+                + "    SELECT mm.*\n"
+                + "    FROM machine mm\n"
+                + "    WHERE mm.machine_code = " + rec + ".machine_code\n"
+                + "    ORDER BY CASE WHEN mm.machine_status IN (" + ACTIVE_MACHINE_STATUSES + ") THEN 0 ELSE 1 END,\n"
+                + "             mm.id DESC\n"
+                + "    LIMIT 1\n"
+                + ") m ON TRUE\n";
+    }
+
+    /**
+     * ใช้กับ query ที่ join ด้วย machineJoin() แล้ว
+     * แถวที่ถูกเลือกจะเป็น inactive ก็ต่อเมื่อเครื่องนี้ไม่มีแถว active เลย
+     */
     private static String activeMachineFilter() {
         if (!HIDE_INACTIVE_MACHINES) return "";
         return "\nAND (m.machine_code IS NULL OR m.machine_status IN (" + ACTIVE_MACHINE_STATUSES + "))";
-    }
-
-    /** ใช้กับ query ที่ไม่ได้ join machine (alias record = "mr") */
-    private static String activeMachineFilterExists() {
-        if (!HIDE_INACTIVE_MACHINES) return "";
-        return "\nAND NOT EXISTS (SELECT 1 FROM machine m3 WHERE m3.machine_code = mr.machine_code"
-                + " AND (m3.machine_status IS NULL OR m3.machine_status NOT IN (" + ACTIVE_MACHINE_STATUSES + ")))";
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
@@ -125,7 +140,7 @@ public class MaintenanceService {
     }
 
     /**
-     * Role filter สำหรับ query ที่ LEFT JOIN machine m แล้ว
+     * Role filter สำหรับ query ที่ join ด้วย machineJoin() แล้ว
      *
      * @param rec alias ของ maintenance_record (เช่น "mr", "r")
      */
@@ -145,28 +160,6 @@ public class MaintenanceService {
             case "MANAGER"    -> "\nAND (m.manager_id = "            + id + " OR " + assigned + ")";
             case "SUPERVISOR" -> "\nAND (m.supervisor_id = "         + id + " OR " + assigned + ")";
             default           -> "\nAND (m.responsible_person_id = " + id + " OR " + assigned + ")";
-        };
-    }
-
-    /** Role filter สำหรับ query ที่ไม่ได้ join machine (ใช้ EXISTS แทน) — alias record ต้องเป็น "mr" */
-    private static String roleFilterExists(MemberPrincipal p) {
-        if ("ADMIN".equals(p.role())) return "";
-        String machineOf = "SELECT 1 FROM machine m2 WHERE m2.machine_code = mr.machine_code";
-
-        if ("DEPARTMENT_ADMIN".equals(p.role())) {
-            return p.departmentId() != null
-                    ? "\nAND EXISTS (" + machineOf + " AND m2.department LIKE " + deptPrefixSubquery(p.departmentId()) + ")"
-                    : "\nAND 1=0";
-        }
-
-        Long id = p.memberId();
-        if (id == null) return "\nAND 1=0";
-        String assigned = "mr.responsible_maintenance = " + id;
-
-        return switch (p.role()) {
-            case "MANAGER"    -> "\nAND (EXISTS (" + machineOf + " AND m2.manager_id = "            + id + ") OR " + assigned + ")";
-            case "SUPERVISOR" -> "\nAND (EXISTS (" + machineOf + " AND m2.supervisor_id = "         + id + ") OR " + assigned + ")";
-            default           -> "\nAND (EXISTS (" + machineOf + " AND m2.responsible_person_id = " + id + ") OR " + assigned + ")";
         };
     }
 
@@ -211,7 +204,7 @@ public class MaintenanceService {
         long me = p.memberId();
         String sql = "SELECT COUNT(*) "
                 + "FROM maintenance_record mr "
-                + "LEFT JOIN machine m ON m.machine_code = mr.machine_code "
+                + machineJoin("mr")
                 + "WHERE mr.id = :id "
                 + "AND (mr.responsible_maintenance = " + me
                 + " OR m.supervisor_id = " + me
@@ -230,7 +223,7 @@ public class MaintenanceService {
         if ("ADMIN".equals(p.role())) return Mono.just(true);
         String sql = "SELECT COUNT(*)\n"
                 + "FROM maintenance_record mr\n"
-                + "LEFT JOIN machine m ON m.machine_code = mr.machine_code\n"
+                + machineJoin("mr")
                 + "WHERE mr.id = :id"
                 + roleFilter(p, "mr");
         return template.getDatabaseClient().sql(sql)
@@ -246,7 +239,7 @@ public class MaintenanceService {
         if ("ADMIN".equals(p.role())) return Mono.justOrEmpty((Set<Long>) null);
         String sql = "SELECT mr.id\n"
                 + "FROM maintenance_record mr\n"
-                + "LEFT JOIN machine m ON m.machine_code = mr.machine_code\n"
+                + machineJoin("mr")
                 + "WHERE mr.machine_code = :machineCode"
                 + roleFilter(p, "mr");
         return template.getDatabaseClient().sql(sql)
@@ -303,7 +296,7 @@ public class MaintenanceService {
                     String countSql =
                             "SELECT COUNT(*)\n"
                                     + "FROM maintenance_record mr\n"
-                                    + "LEFT JOIN machine m ON m.machine_code = mr.machine_code"
+                                    + machineJoin("mr")
                                     + where;
 
                     String dataSql =
@@ -316,7 +309,7 @@ public class MaintenanceService {
                                     + "    m.department AS machine_department_code,\n"
                                     + "    d.department AS machine_department_name\n"
                                     + "FROM maintenance_record mr\n"
-                                    + "LEFT JOIN machine m ON m.machine_code = mr.machine_code\n"
+                                    + machineJoin("mr")
                                     + DEPARTMENT_JOIN
                                     + "LEFT JOIN member mb ON mb.id = mr.responsible_maintenance"
                                     + where
@@ -398,7 +391,7 @@ public class MaintenanceService {
                                     + "    mr.status                                AS status,\n"
                                     + "    mr.maintenance_by                        AS maintenance_by\n"
                                     + "FROM maintenance_record mr\n"
-                                    + "LEFT JOIN machine m ON m.machine_code = mr.machine_code\n"
+                                    + machineJoin("mr")
                                     + DEPARTMENT_JOIN
                                     + "WHERE mr.years IS NOT NULL\n"
                                     + "AND " + notCanceled("mr")
@@ -490,7 +483,7 @@ public class MaintenanceService {
                                     + "            ELSE COALESCE(m.department, '" + UNASSIGNED_DEPARTMENT + "')\n"
                                     + "        END AS department_name\n"
                                     + "    FROM maintenance_record mr\n"
-                                    + "    LEFT JOIN machine m ON m.machine_code = mr.machine_code\n"
+                                    + machineJoin("mr")
                                     + DEPARTMENT_JOIN
                                     + "    WHERE " + notCanceled("mr") + "\n"
                                     + "      AND mr.years::int = :year"
@@ -530,11 +523,12 @@ public class MaintenanceService {
                                     + "    COUNT(CASE WHEN " + overdueCond("mr.") + " THEN 1 END)  AS total_overdue,\n"
                                     + "    COUNT(CASE WHEN " + notDueCond("mr.")  + " THEN 1 END)  AS total_not_due\n"
                                     + "FROM maintenance_record mr\n"
+                                    + machineJoin("mr")
                                     + "LEFT JOIN member mb ON mb.id = mr.responsible_maintenance\n"
                                     + "WHERE mr.years IS NOT NULL\n"
                                     + "AND " + notCanceled("mr")
-                                    + roleFilterExists(principal)
-                                    + activeMachineFilterExists()
+                                    + roleFilter(principal, "mr")
+                                    + activeMachineFilter()
                                     + (year != null ? "\nAND mr.years::int = :year" : "")
                                     + mbClause(maintenanceBy, "mr")
                                     + "\nGROUP BY mr.years::int, EXTRACT(MONTH FROM mr.due_date), mr.responsible_maintenance"
@@ -607,7 +601,7 @@ public class MaintenanceService {
                                     + "    m.department                             AS machine_department_code,\n"
                                     + "    COALESCE(d.department, m.department, '') AS machine_department_name\n"
                                     + "FROM maintenance_record r\n"
-                                    + "LEFT JOIN machine m ON m.machine_code = r.machine_code\n"
+                                    + machineJoin("r")
                                     + DEPARTMENT_JOIN
                                     + "LEFT JOIN member mb ON mb.id = r.responsible_maintenance\n"
                                     + "WHERE " + notCanceled("r") + "\n"
