@@ -94,11 +94,11 @@ public class CalibrationService {
         }
         Long id = p.memberId();
         if (id == null) return "\nAND 1=0";
-        return switch (p.role()) {
-            case "MANAGER"    -> "\nAND m.manager_id = "            + id;
-            case "SUPERVISOR" -> "\nAND m.supervisor_id = "         + id;
-            default           -> "\nAND m.responsible_person_id = " + id;
-        };
+        // ทุก role (ยกเว้น ADMIN / DEPARTMENT_ADMIN) เห็นเครื่องที่ตัวเองเป็น
+        // ผู้รับผิดชอบ / supervisor / manager อย่างใดอย่างหนึ่ง (ตรงกับ canEdit)
+        return "\nAND (m.responsible_person_id = " + id
+                + " OR m.supervisor_id = "            + id
+                + " OR m.manager_id = "               + id + ")";
     }
 
     // ═══════════════════════════════════════════════════════════════════════════
